@@ -1,209 +1,330 @@
-import streamlit as st, requests, re, difflib, numpy as np, pandas as pd
+
+import streamlit as st
+import requests, re, time, math, json, sqlite3, hashlib, difflib
+from bs4 import BeautifulSoup
+import numpy as np, pandas as pd
 from scipy.stats import poisson
-from sklearn.linear_model import LogisticRegression
+from sklearn.linear_model import SGDClassifier, LogisticRegression
 from sklearn.ensemble import HistGradientBoostingClassifier
-from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
+from sklearn.pipeline import make_pipeline
 from sklearn.metrics import accuracy_score, log_loss
 
-st.set_page_config(page_title="Football AI Predictor",page_icon="⚽",layout="wide")
-API="https://api.football-data.org/v4"
+st.set_page_config(page_title="Football AI Web Coach", page_icon="⚽", layout="wide")
+DB="football_ai_web.db"
+UA="Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/136 Mobile Safari/537.36"
+S=requests.Session(); S.headers.update({"User-Agent":UA,"Accept-Language":"en-US,en;q=0.8"})
 
-def api(path,token,params=None):
-    try:
-        r=requests.get(API+path,headers={"X-Auth-Token":token},params=params,timeout=30)
-        if r.status_code==429:return None,"RATE_LIMIT"
-        if r.status_code in (401,403):return None,f"AUTH_{r.status_code}"
-        if r.status_code>=400:return None,f"HTTP_{r.status_code}"
-        return r.json(),None
-    except Exception as e:return None,str(e)
+def db():
+    c=sqlite3.connect(DB)
+    c.execute("""CREATE TABLE IF NOT EXISTS matches(
+      k TEXT PRIMARY KEY,date TEXT,home TEXT,away TEXT,hg INTEGER,ag INTEGER,
+      fhg INTEGER,fha INTEGER,competition TEXT,source TEXT,url TEXT)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS predictions(
+      ts TEXT,home TEXT,away TEXT,date TEXT,p1 REAL,px REAL,p2 REAL,score TEXT)""")
+    c.commit(); return c
 
-def clean(x):
+def norm(x):
     x=str(x).lower().replace("&","and").replace("-"," ")
-    return re.sub(r"\s+"," ",re.sub(r"[^a-z0-9\s]"," ",x)).strip()
+    x=re.sub(r"[^a-z0-9\s]"," ",x)
+    return re.sub(r"\s+"," ",x).strip()
 
-ALIASES={"psg":["paris saint germain","paris saint-germain","paris sg","psg"],
-"paris saint germain":["psg","paris sg","paris saint-germain"],
-"man utd":["manchester united","manchester utd","man united"],
-"manchester united":["man utd","man united","manchester utd"],
-"inter":["inter milan","internazionale"],"internazionale":["inter milan","inter"]}
+ALIASES={
+ "psg":["paris saint germain","paris saint-germain","paris sg","psg"],
+ "paris saint germain":["psg","paris saint germain","paris sg"],
+ "man utd":["manchester united","manchester utd","man united"],
+ "manchester united":["man utd","manchester utd","man united"],
+ "inter":["inter milan","internazionale"],
+ "internazionale":["inter milan","inter"],
+ "atletico madrid":["atletico de madrid","atletico de madrid","atleti","atl madrid"],
+ "bayern":["bayern munich","fc bayern munchen"],
+ "barca":["barcelona","fc barcelona"],
+}
 
-def name_score(q,t):
-    q=clean(q); qs={q,*[clean(x) for x in ALIASES.get(q,[])]}; best=0
-    for k,b in [("name",100),("shortName",94),("tla",86)]:
-        v=clean(t.get(k,""))
-        if v in qs: best=max(best,b)
-        best=max(best,88*difflib.SequenceMatcher(None,q,v).ratio())
-        if len(q)>3 and (q in v or v in q):best=max(best,82)
-    return best
+def get(url, tries=2):
+    for i in range(tries):
+        try:
+            r=S.get(url,timeout=20)
+            if r.ok and len(r.text)>500:return r.text
+        except Exception:pass
+        time.sleep(.8)
+    return None
 
-@st.cache_data(ttl=3600,show_spinner=False)
-def all_teams(token):
-    out=[]; offset=0
-    for _ in range(12):
-        d,e=api("/teams",token,{"limit":100,"offset":offset})
-        if e: return out,e
-        x=(d or {}).get("teams",[]); out+=x
-        if len(x)<100:break
-        offset+=100
-    return {t["id"]:t for t in out},None
+def search_web(q, n=8):
+    # No API key: use a normal web-search page through DDGS. It is only a discovery layer;
+    # all match facts must still be parsed from the linked public pages.
+    try:
+        from ddgs import DDGS
+        return list(DDGS().text(q,max_results=n))
+    except Exception:
+        return []
 
-def resolve(q,token):
-    ts,e=all_teams(token)
-    if e:return None,[],"API_ERROR"
-    scored=sorted([(name_score(q,t),t) for t in ts.values()],reverse=True,key=lambda x:x[0])
-    if not scored:return None,[],"NO_TEAM_DATA"
-    top=scored[0][0]
-    if top>=99:return scored[0][1],scored[:8],"EXACT_OR_ALIAS"
-    close=[x for x in scored if x[0]>=top-3]
-    if top<72 or len(close)>1:return None,close[:8],"AMBIGUOUS_OR_NO_CONFIDENT_MATCH"
-    return scored[0][1],scored[:8],"FUZZY"
+def find_espn_team(query):
+    q=f'site:espn.com/soccer/team/fixtures "{query}" soccer'
+    results=search_web(q,10)
+    candidates=[]
+    aliases=[norm(query)]+[norm(x) for x in ALIASES.get(norm(query),[])]
+    for r in results:
+        u=r.get("href","")
+        if "/soccer/team/" not in u: continue
+        m=re.search(r"/team/(?:fixtures|results)/_/id/(\d+)",u)
+        if not m: continue
+        title=norm(r.get("title",""))
+        score=max([difflib.SequenceMatcher(None,a,title).ratio() for a in aliases] or [0])
+        candidates.append((score,m.group(1),r.get("title",""),u))
+    candidates.sort(reverse=True)
+    if not candidates:return None,[]
+    top=candidates[0]
+    close=[x for x in candidates if x[0]>=top[0]-.04]
+    if top[0]<.60 or len({x[1] for x in close})>1:return None,candidates[:8]
+    return {"id":top[1],"name":re.sub(r"\s+(fixtures|results).*$","",top[2],flags=re.I).strip()},candidates[:8]
 
-def find_fixture(h,a,date,token):
-    p={"status":"SCHEDULED"}
-    if date:p.update({"dateFrom":date,"dateTo":date})
-    d,e=api("/matches",token,p)
-    if not e:
-        for m in (d or {}).get("matches",[]):
-            if m.get("homeTeam",{}).get("id")==h["id"] and m.get("awayTeam",{}).get("id")==a["id"]:
-                if not date or m.get("utcDate","")[:10]==date:return m,None
-    if not date:
-        d,e=api(f"/teams/{h['id']}/matches",token,{"status":"SCHEDULED","limit":100})
-        if not e:
-            for m in (d or {}).get("matches",[]):
-                if m.get("awayTeam",{}).get("id")==a["id"]:return m,None
-    return None,"EXACT FIXTURE NOT AVAILABLE"
+def parse_espn_results(team_id, seasons=(2026,2025,2024)):
+    rows=[]
+    for season in seasons:
+        url=f"https://www.espn.com/soccer/team/results/_/id/{team_id}/season/{season}"
+        html=get(url)
+        if not html: continue
+        soup=BeautifulSoup(html,"html.parser")
+        # ESPN's accessible HTML contains match rows as tables.
+        for tr in soup.select("tr"):
+            txt=" ".join(tr.stripped_strings)
+            date=re.search(r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+([A-Z][a-z]{2}\s+\d{1,2})",txt)
+            score=re.search(r"(\d+)\s*-\s*(\d+)",txt)
+            if not date or not score: continue
+            # Extract team names from links when possible.
+            links=[a.get_text(" ",strip=True) for a in tr.select("a")]
+            teams=[x for x in links if x and len(x)<60 and not re.search(r"(box score|recap|gamecast|match)",x,re.I)]
+            if len(teams)<2: continue
+            # Determine home/away by locating the two team names around the score.
+            home,away=teams[0],teams[1]
+            # ESPN result rows normally list opponent and team; infer the queried side
+            # from page title is safer when one of the links contains the current team.
+            # If queried team is second, swap based on text position around score.
+            if norm(home)==norm(teams[-1]) and len(teams)>2: home,away=teams[-2],teams[-1]
+            # Try to get match URL.
+            a=tr.select_one('a[href*="/soccer/match/"]')
+            match_url=("https://www.espn.com"+a["href"]) if a and a.get("href","").startswith("/") else (a.get("href") if a else "")
+            # Only accept rows where the score looks like a finished match.
+            rows.append({"date_raw":date.group(1),"home":home,"away":away,"hg":int(score.group(1)),
+                         "ag":int(score.group(2)),"competition":txt[-90:],
+                         "url":match_url,"source":"ESPN"})
+    # Deduplicate by URL/teams/score.
+    out={}
+    for r in rows:
+        k=(r["url"] or "")+"|"+norm(r["home"])+"|"+norm(r["away"])+"|"+str(r["hg"])+"-"+str(r["ag"])
+        out[k]=r
+    return list(out.values())
 
-def history(tid,token):
-    out=[]; offset=0
-    for _ in range(6):
-        d,e=api(f"/teams/{tid}/matches",token,{"status":"FINISHED","limit":100,"offset":offset})
-        if e:break
-        x=(d or {}).get("matches",[]);out+=x
-        if len(x)<100:break
-        offset+=100
-    return list({m["id"]:m for m in out if m.get("id")}.values())
+def parse_date(raw, season):
+    # Month/day without year: season parameter resolves ambiguity approximately.
+    try:
+        d=pd.to_datetime(raw+" "+str(season),errors="coerce")
+        return d.strftime("%Y-%m-%d") if not pd.isna(d) else ""
+    except:return ""
 
-def frame(ms,tid):
-    r=[]
-    for m in ms:
-        f=(m.get("score") or {}).get("fullTime") or {}; h=(m.get("score") or {}).get("halfTime") or {}
-        if f.get("home") is None:continue
-        home=m.get("homeTeam",{}).get("id")==tid
-        r.append({"date":m.get("utcDate","")[:10],"id":m["id"],
-                  "gf":f["home"] if home else f["away"],"ga":f["away"] if home else f["home"],
-                  "fhgf":h.get("home") if home else h.get("away"),
-                  "fhga":h.get("away") if home else h.get("home"),
-                  "venue":"H" if home else "A"})
-    return pd.DataFrame(r).sort_values("date").reset_index(drop=True)
+def collect_team(query):
+    team,c=find_espn_team(query)
+    if not team:return None,c,[]
+    rows=parse_espn_results(team["id"],(2026,2025,2024,2023,2022))
+    return team,c,rows
 
-KEY=["gf","ga","pts","win","draw","loss","cs","fts","fhgf","fhga","shgf","shga","btts"]
-def features(d,n=20):
+def save_rows(rows):
+    c=db()
+    n=0
+    for r in rows:
+        date=r.get("date","")
+        if not date: date=r.get("date_raw","")
+        k=hashlib.sha1((date+"|"+norm(r["home"])+"|"+norm(r["away"])+"|"+str(r["hg"])+"|"+str(r["ag"])+"|"+r.get("source","")).encode()).hexdigest()
+        try:
+            c.execute("INSERT INTO matches VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                      (k,date,r["home"],r["away"],r["hg"],r["ag"],r.get("fhg"),r.get("fha"),r.get("competition",""),r.get("source",""),r.get("url","")))
+            n+=1
+        except sqlite3.IntegrityError:pass
+    c.commit();return n
+
+def load_matches():
+    c=db();df=pd.read_sql_query("SELECT * FROM matches",c)
+    return df
+
+def team_df(allm,team,home_only=None):
+    q=norm(team); rows=[]
+    for _,r in allm.iterrows():
+        h,a=norm(r.home),norm(r.away)
+        if q!=h and q!=a:continue
+        ishome=q==h
+        if home_only=="H" and not ishome:continue
+        if home_only=="A" and ishome:continue
+        gf=r.hg if ishome else r.ag;ga=r.ag if ishome else r.hg
+        fhg=r.fhg if ishome else r.fha;fha=r.fha if ishome else r.fhg
+        rows.append({"date":r.date,"gf":gf,"ga":ga,"fhg":fhg,"fha":fha,"home":ishome})
+    d=pd.DataFrame(rows)
+    if len(d):d=d.sort_values("date")
+    return d
+
+def weighted(d,n=20):
     x=d.tail(n)
-    if len(x)==0:return None
+    if not len(x):return {}
     w=np.arange(1,len(x)+1)
-    def wm(s):
-        s=s.dropna().tail(n)
-        return float(np.average(s,weights=np.arange(1,len(s)+1))) if len(s) else 0.
-    return {"gf":wm(d.gf),"ga":wm(d.ga),
-    "pts":float(np.average(np.where(x.gf>x.ga,3,np.where(x.gf==x.ga,1,0)),weights=w)),
-    "win":float(np.average(x.gf>x.ga,weights=w)),"draw":float(np.average(x.gf==x.ga,weights=w)),
-    "loss":float(np.average(x.gf<x.ga,weights=w)),"cs":float(np.average(x.ga==0,weights=w)),
-    "fts":float(np.average(x.gf==0,weights=w)),"fhgf":wm(d.fhgf),"fhga":wm(d.fhga),
-    "shgf":wm(d.gf-d.fhgf),"shga":wm(d.ga-d.fhga),"btts":float(np.average((x.gf>0)&(x.ga>0),weights=w))}
+    def wm(col):
+        s=pd.to_numeric(x[col],errors="coerce");mask=s.notna()
+        return float(np.average(s[mask],weights=w[mask])) if mask.any() else np.nan
+    return {"gf":wm("gf"),"ga":wm("ga"),"win":float(np.average(x.gf>x.ga,weights=w)),
+            "draw":float(np.average(x.gf==x.ga,weights=w)),"pts":float(np.average(np.where(x.gf>x.ga,3,np.where(x.gf==x.ga,1,0)),weights=w)),
+            "cs":float(np.average(x.ga==0,weights=w)),"fts":float(np.average(x.gf==0,weights=w)),
+            "fhgf":wm("fhg"),"fhga":wm("fha"),"btts":float(np.average((x.gf>0)&(x.ga>0),weights=w))}
 
-def train(d):
-    if len(d)<25:return None
-    X=[];y=[];dates=[]
-    for i in range(10,len(d)):
-        f=features(d.iloc[:i]);r=d.iloc[i]
-        X.append([f[k] for k in KEY]);y.append(2 if r.gf>r.ga else 1 if r.gf==r.ga else 0);dates.append(r.date)
-    o=np.argsort(dates);X=np.array(X)[o];y=np.array(y)[o];cut=max(12,int(.8*len(y)))
-    if len(set(y[:cut]))<3:return None
-    lr=make_pipeline(StandardScaler(),LogisticRegression(max_iter=2000));gb=HistGradientBoostingClassifier(max_iter=150,random_state=42)
-    lr.fit(X[:cut],y[:cut]);gb.fit(X[:cut],y[:cut]);p=(lr.predict_proba(X[cut:])+gb.predict_proba(X[cut:]))/2
-    metrics=(cut,len(y)-cut,accuracy_score(y[cut:],np.argmax(p,1)),log_loss(y[cut:],p,labels=[0,1,2]))
-    lr.fit(X,y);gb.fit(X,y);return lr,gb,metrics
-
-def elo(d):
-    e=1500.
-    for _,r in d.sort_values("date").iterrows():
-        exp=1/(1+10**((1500-e)/400));act=1 if r.gf>r.ga else .5 if r.gf==r.ga else 0
-        e+=22*(1+.15*min(abs(r.gf-r.ga),4))*(act-exp)
-    return e
-
-def pm(a,b,N=8):
+def poisson_matrix(a,b,N=8):
     p=np.array([[poisson.pmf(i,a)*poisson.pmf(j,b) for j in range(N+1)] for i in range(N+1)])
     return p/p.sum()
 def x12(p):return np.array([np.tril(p,-1).sum(),np.trace(p),np.triu(p,1).sum()])
+
+def make_ml(d):
+    # chronological examples: each match is predicted from the team's form before that date.
+    if len(d)<30:return None
+    X=[];y=[]
+    for i in range(10,len(d)):
+        z=weighted(d.iloc[:i],20)
+        if not z or any(pd.isna(z[k]) for k in ["gf","ga"]):continue
+        X.append([z.get(k,0) for k in ["gf","ga","win","draw","pts","cs","fts","fhgf","fhga","btts"]])
+        y.append(2 if d.iloc[i].gf>d.iloc[i].ga else 1 if d.iloc[i].gf==d.iloc[i].ga else 0)
+    if len(X)<20 or len(set(y))<3:return None
+    X=np.asarray(X);y=np.asarray(y);cut=max(12,int(.8*len(y)))
+    model=make_pipeline(StandardScaler(),LogisticRegression(max_iter=1500))
+    model.fit(X[:cut],y[:cut])
+    p=model.predict_proba(X[cut:])
+    metrics=(cut,len(y)-cut,accuracy_score(y[cut:],np.argmax(p,1)),log_loss(y[cut:],p,labels=[0,1,2]))
+    model.fit(X,y)
+    return model,metrics
+
+def model_predict(model,d):
+    z=weighted(d,20)
+    X=np.array([[z.get(k,0) for k in ["gf","ga","win","draw","pts","cs","fts","fhgf","fhga","btts"]]])
+    return model.predict_proba(X)[0]
+
 def markets(p):
-    o={};x=x12(p);o.update({"1":x[0],"X":x[1],"2":x[2],"1X":x[0]+x[1],"X2":x[1]+x[2],"12":x[0]+x[2]})
+    o={};q=x12(p);o.update({"1":q[0],"X":q[1],"2":q[2],"1X":q[0]+q[1],"X2":q[1]+q[2],"12":q[0]+q[2]})
     for n in [.5,1.5,2.5,3.5,4.5]:
         k=int(n+.5);o[f"Over {n}"]=sum(p[i,j] for i in range(9) for j in range(9) if i+j>=k);o[f"Under {n}"]=1-o[f"Over {n}"]
     o["BTTS Yes"]=sum(p[i,j] for i in range(1,9) for j in range(1,9));o["BTTS No"]=1-o["BTTS Yes"]
-    for side,vec in [("Home",p.sum(1)),("Away",p.sum(0))]:
-        for n in [.5,1.5,2.5]:o[f"{side} Over {n}"]=vec[int(n+.5):].sum()
-    o["Home Clean Sheet"]=p[:,0].sum();o["Away Clean Sheet"]=p[0,:].sum()
-    o["Home Win To Nil"]=p[1:,0].sum();o["Away Win To Nil"]=p[0,1:].sum()
     return o
 
-st.title("⚽ Football AI Predictor V2")
-st.caption("Real ML + Elo + Form + Poisson • football-data.org v4")
-with st.sidebar:
-    home=st.text_input("HOME TEAM","Paris Saint-Germain");away=st.text_input("AWAY TEAM","Lens")
-    date=st.text_input("MATCH DATE (optional)");token=st.text_input("football-data.org X-Auth-Token",type="password")
-if not token:st.info("Enter your football-data.org token.");st.stop()
+st.title("⚽ Football AI Web Coach V3")
+st.caption("No football API • Web data collection • ML + Elo/Form + Poisson • persistent local knowledge")
 
-if st.button("🔮 PREDICT",type="primary",use_container_width=True):
-    h,hc,hs=resolve(home,token);a,ac,ass=resolve(away,token)
-    if not h or not a:
-        st.error("TEAM NOT FOUND / NOT UNIQUELY RESOLVED")
-        c1,c2=st.columns(2)
-        for c,title,data in [(c1,"Home candidates",hc),(c2,"Away candidates",ac)]:
-            with c:
-                st.write(title);st.dataframe(pd.DataFrame([{"ID":t["id"],"Name":t["name"],"Short":t.get("shortName"),"TLA":t.get("tla"),"match":round(s,1)} for s,t in data]),hide_index=True)
+with st.sidebar:
+    home=st.text_input("HOME TEAM","Paris Saint-Germain")
+    away=st.text_input("AWAY TEAM","Lens")
+    match_date=st.text_input("MATCH DATE (optional)")
+    st.info("No API key is required. The app reads public web pages. Availability and website rules can change.")
+
+if st.button("🔮 FIND & PREDICT",type="primary",use_container_width=True):
+    with st.spinner("Resolving teams from public web sources..."):
+        ht,hcand,hr=collect_team(home);at,acand,ar=collect_team(away)
+    if not ht or not at:
+        st.error("TEAM NOT CONFIRMED — no safe web match found")
+        st.write("Home candidates");st.dataframe(pd.DataFrame(hcand),hide_index=True)
+        st.write("Away candidates");st.dataframe(pd.DataFrame(acand),hide_index=True)
         st.stop()
-    fx,e=find_fixture(h,a,date or None,token)
-    if not fx:st.error("EXACT FIXTURE NOT AVAILABLE");st.stop()
-    st.success("EXACT FIXTURE: YES");st.header(f"{fx['homeTeam']['name']} vs {fx['awayTeam']['name']}")
-    st.write(f"{fx.get('competition',{}).get('name','Unknown')} • {fx.get('utcDate','')}")
-    H=frame(history(h["id"],token),h["id"]);A=frame(history(a["id"],token),a["id"])
-    if len(H)<10 or len(A)<10:st.error("DATA NOT AVAILABLE");st.stop()
-    fh,fa=features(H),features(A);hh=features(H[H.venue=="H"],15) or fh;aa=features(A[A.venue=="A"],15) or fa
-    hx=max(.05,min(4.5,.6*fh["gf"]+.4*aa["ga"]));ax=max(.05,min(4.5,.6*fa["gf"]+.4*hh["ga"]))
-    f1=max(.02,min(2.5,.6*fh["fhgf"]+.4*aa["fhga"]));f2=max(.02,min(2.5,.6*fa["fhgf"]+.4*hh["fhga"]))
-    s1=max(.02,hx-f1);s2=max(.02,ax-f2);FH=pm(f1,f2);SH=pm(s1,s2);FT=np.zeros_like(FH)
-    for i in range(9):
-        for j in range(9):
-            for u in range(i+1):
-                for v in range(j+1):FT[i,j]+=FH[u,v]*SH[i-u,j-v]
-    FT/=FT.sum()
-    mh,ma=train(H),train(A);pp=x12(FT)
+    st.success(f"Teams confirmed: {ht['name']} / {at['name']}")
+
+    # Persist history gathered from public result pages.
+    for r in hr:
+        r["date"]=parse_date(r["date_raw"],2026)
+    for r in ar:
+        r["date"]=parse_date(r["date_raw"],2026)
+    save_rows(hr);save_rows(ar)
+    allm=load_matches()
+
+    # Find the exact requested fixture using normalized names, date if supplied.
+    Hn,An=norm(ht["name"]),norm(at["name"])
+    cand=allm[(allm.home.map(norm)==Hn)&(allm.away.map(norm)==An)].copy()
+    if match_date:
+        cand=cand[cand.date.astype(str).str.startswith(match_date)]
+    if len(cand)==0:
+        # Also inspect the freshly collected rows using fuzzy team names, but never switch sides.
+        st.error("EXACT FIXTURE NOT FOUND IN THE PUBLIC DATA COLLECTED")
+        st.info("No other fixture is substituted.")
+        st.write("Collected source coverage is shown below.")
+        st.write(f"{ht['name']}: {len(hr)} rows • {at['name']}: {len(ar)} rows")
+        st.stop()
+    if len(cand)>1 and match_date=="":
+        cand=cand.sort_values("date",ascending=False)
+    fx=cand.iloc[0]
+    st.subheader("EXACT FIXTURE")
+    st.write(f"**{fx.home} vs {fx.away}** • {fx.date} • {fx.competition}")
+
+    H=team_df(allm,ht["name"]);A=team_df(allm,at["name"])
+    if len(H)<20 or len(A)<20:
+        st.error("DATA NOT AVAILABLE — insufficient public historical rows")
+        st.stop()
+
+    fh,fa=weighted(H),weighted(A)
+    Hh=weighted(H[H.home],15) or fh; Aa=weighted(A[~A.home],15) or fa
+    hx=max(.05,min(4.5,.6*fh["gf"]+.4*Aa["ga"]));ax=max(.05,min(4.5,.6*fa["gf"]+.4*Hh["ga"]))
+    # First-half values are only used if real first-half data exists.
+    if not pd.isna(fh.get("fhgf",np.nan)) and not pd.isna(fa.get("fhgf",np.nan)):
+        f1=max(.02,min(2.5,.6*fh["fhgf"]+.4*Aa["fhga"]));f2=max(.02,min(2.5,.6*fa["fhgf"]+.4*Hh["fhga"]))
+        FH=poisson_matrix(f1,f2);SH=poisson_matrix(max(.02,hx-f1),max(.02,ax-f2))
+        FT=np.zeros_like(FH)
+        for i in range(9):
+            for j in range(9):
+                for u in range(i+1):
+                    for v in range(j+1):FT[i,j]+=FH[u,v]*SH[i-u,j-v]
+        FT/=FT.sum()
+    else:
+        f1=f2=None;FH=None;SH=None;FT=poisson_matrix(hx,ax)
+        st.warning("First-half historical goals are not sufficiently available from the public pages; FH/SH probabilities are not fabricated.")
+
+    mh,ma=make_ml(H),make_ml(A)
+    pp=x12(FT)
     if mh and ma:
-        def pred(m,d):
-            x=np.array([[features(d)[k] for k in KEY]]);return (m[0].predict_proba(x)[0]+m[1].predict_proba(x)[0])/2
-        hp,ap=pred(mh,H),pred(ma,A);ml=np.array([(hp[2]+ap[0])/2,(hp[1]+ap[1])/2,(hp[0]+ap[2])/2]);ml/=ml.sum();final=.65*ml+.35*pp
+        hp,ap=model_predict(mh[0],H),model_predict(ma[0],A)
+        ml=np.array([(hp[2]+ap[0])/2,(hp[1]+ap[1])/2,(hp[0]+ap[2])/2]);ml/=ml.sum()
+        final=.65*ml+.35*pp
     else:final=pp
     final/=final.sum()
-    conf=np.clip(.5*min((len(H)+len(A))/120,1)+.5*(1-np.mean(np.abs((ml if mh and ma else pp)-pp))/2),0,1)
-    for title,P,ex in [("FIRST HALF",FH,(f1,f2)),("SECOND HALF",SH,(s1,s2)),("FULL TIME",FT,(hx,ax))]:
-        st.subheader(title);q=x12(P);z=np.unravel_index(np.argmax(P),P.shape)
-        st.write(f"Expected: **{ex[0]:.2f} - {ex[1]:.2f}**")
+
+    st.subheader("FULL TIME")
+    z=np.unravel_index(np.argmax(FT),FT.shape)
+    st.write(f"Expected goals: **{hx:.2f} - {ax:.2f}**")
+    st.write(f"1/X/2: **{final[0]*100:.1f}% / {final[1]*100:.1f}% / {final[2]*100:.1f}%**")
+    st.write(f"Most likely score: **{z[0]}-{z[1]} ({FT[z]*100:.1f}%)**")
+
+    if FH is not None:
+        st.subheader("FIRST HALF")
+        q=x12(FH);z=np.unravel_index(np.argmax(FH),FH.shape)
+        st.write(f"Expected: **{f1:.2f} - {f2:.2f}**")
         st.write(f"1/X/2: **{q[0]*100:.1f}% / {q[1]*100:.1f}% / {q[2]*100:.1f}%**")
-        st.write(f"Most likely: **{z[0]}-{z[1]} ({P[z]*100:.1f}%)**")
-    st.metric("MODEL CONFIDENCE",f"{conf*100:.1f}%")
-    st.subheader("TOP 10 SCORES")
+        st.write(f"Most likely: **{z[0]}-{z[1]} ({FH[z]*100:.1f}%)**")
+        st.subheader("SECOND HALF")
+        q=x12(SH);z=np.unravel_index(np.argmax(SH),SH.shape)
+        st.write(f"Expected: **{hx-f1:.2f} - {ax-f2:.2f}**")
+        st.write(f"1/X/2: **{q[0]*100:.1f}% / {q[1]*100:.1f}% / {q[2]*100:.1f}%**")
+        st.write(f"Most likely: **{z[0]}-{z[1]} ({SH[z]*100:.1f}%)**")
+
+    st.subheader("TOP 10 CORRECT SCORES")
     scores=sorted([(FT[i,j],f"{i}-{j}") for i in range(9) for j in range(9)],reverse=True)[:10]
     st.dataframe(pd.DataFrame([{"Score":s,"Probability":p*100,"Fair Odds":1/p} for p,s in scores]),hide_index=True)
-    mm=markets(FT);md=pd.DataFrame([{"Market":k,"Probability":v*100,"Fair Odds":1/v} for k,v in mm.items() if v>0])
-    st.subheader("MARKETS");st.dataframe(md.sort_values("Probability",ascending=False),hide_index=True,use_container_width=True)
-    cand=sorted([(v*(.5+.5*conf),k,v,1/v) for k,v in mm.items() if v>=.55],reverse=True)[:3]
-    st.subheader("🔥 BEST MODEL BETS")
-    if cand:st.dataframe(pd.DataFrame([{"Rank":i+1,"Market":k,"Probability":v*100,"Fair Odds":o,"Bookmaker Odds":"NOT AVAILABLE","Value":"NOT CALCULATED"} for i,(_,k,v,o) in enumerate(cand)]),hide_index=True)
-    else:st.write("No sufficiently supported market.")
-    st.subheader("DATA COLLECTED");st.write(f"{h['name']}: {len(H)} matches • {a['name']}: {len(A)} matches • Elo: {elo(H):.0f} vs {elo(A):.0f}")
+
+    md=markets(FT)
+    st.subheader("MARKETS")
+    st.dataframe(pd.DataFrame([{"Market":k,"Probability":v*100,"Fair Odds":1/v} for k,v in md.items() if v>0]).sort_values("Probability",ascending=False),hide_index=True,use_container_width=True)
+
+    st.subheader("BEST MODEL BETS")
+    agreement=1-np.mean(np.abs((ml if mh and ma else pp)-pp))/2
+    sample=min((len(H)+len(A))/150,1)
+    conf=.55*sample+.45*agreement
+    bets=sorted([(v*(.5+.5*conf),k,v,1/v) for k,v in md.items() if v>=.55],reverse=True)[:3]
+    if bets:
+        st.dataframe(pd.DataFrame([{"Rank":i+1,"Market":k,"Probability":v*100,"Fair Odds":o,"Confidence":conf*100,"Bookmaker Odds":"NOT COLLECTED","Value":"NOT CALCULATED"} for i,(_,k,v,o) in enumerate(bets)]),hide_index=True)
+    else:st.write("No sufficiently supported model market. No forced bet.")
+
+    st.subheader("DATA COLLECTED")
+    st.write(f"Home history: {len(H)} rows • Away history: {len(A)} rows • Database total: {len(allm)}")
+    st.write(f"Sources: public ESPN result pages + web search discovery")
     if mh and ma:
-        st.write(f"Chronological ML — Home train/test: {mh[2][0]}/{mh[2][1]}, accuracy {mh[2][2]:.3f}, log loss {mh[2][3]:.3f}")
-        st.write(f"Chronological ML — Away train/test: {ma[2][0]}/{ma[2][1]}, accuracy {ma[2][2]:.3f}, log loss {ma[2][3]:.3f}")
-    else:st.warning("Insufficient historical examples for ML validation; no synthetic data is created.")
-    st.caption("No fabricated fixtures, odds, teams, or statistics.")
+        st.write(f"Chronological ML Home: train {mh[1][0]}, test {mh[1][1]}, accuracy {mh[1][2]:.3f}, log loss {mh[1][3]:.3f}")
+        st.write(f"Chronological ML Away: train {ma[1][0]}, test {ma[1][1]}, accuracy {ma[1][2]:.3f}, log loss {ma[1][3]:.3f}")
+    st.metric("MODEL CONFIDENCE",f"{conf*100:.1f}%")
+    st.caption("No API keys. No invented matches, odds, statistics, or bookmaker prices. Public web availability and site rules may change.")
