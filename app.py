@@ -1,476 +1,209 @@
-
-import streamlit as st
-import requests, math, json, os, hashlib
-import numpy as np
-import pandas as pd
-from datetime import datetime, timezone, timedelta
+import streamlit as st, requests, re, difflib, numpy as np, pandas as pd
 from scipy.stats import poisson
-from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import accuracy_score, log_loss, brier_score_loss
+from sklearn.metrics import accuracy_score, log_loss
 
-st.set_page_config(page_title="Football AI Predictor", page_icon="⚽", layout="wide")
+st.set_page_config(page_title="Football AI Predictor",page_icon="⚽",layout="wide")
+API="https://api.football-data.org/v4"
 
-FD_API = "https://api.football-data.org/v4"
-
-# -------------------- API --------------------
-def fd_get(path, token, params=None):
+def api(path,token,params=None):
     try:
-        r = requests.get(FD_API + path,
-                         headers={"X-Auth-Token": token},
-                         params=params, timeout=30)
-        if r.status_code == 429:
-            return None, "RATE_LIMIT"
-        if r.status_code in (401,403):
-            return None, f"AUTH_{r.status_code}"
-        if r.status_code >= 400:
-            return None, f"HTTP_{r.status_code}: {r.text[:180]}"
-        return r.json(), None
-    except Exception as e:
-        return None, str(e)
+        r=requests.get(API+path,headers={"X-Auth-Token":token},params=params,timeout=30)
+        if r.status_code==429:return None,"RATE_LIMIT"
+        if r.status_code in (401,403):return None,f"AUTH_{r.status_code}"
+        if r.status_code>=400:return None,f"HTTP_{r.status_code}"
+        return r.json(),None
+    except Exception as e:return None,str(e)
 
-def norm(s):
-    import re
-    return re.sub(r"\s+"," ",re.sub(r"[^a-z0-9 ]"," ",str(s).lower())).strip()
+def clean(x):
+    x=str(x).lower().replace("&","and").replace("-"," ")
+    return re.sub(r"\s+"," ",re.sub(r"[^a-z0-9\s]"," ",x)).strip()
 
-ALIASES = {
-    "psg": ["paris saint germain","paris saint-germain","paris sg"],
-    "paris saint germain": ["psg","paris saint-germain","paris sg"],
-    "inter": ["inter milan","internazionale"],
-    "internazionale": ["inter","inter milan"],
-    "man united": ["manchester united"],
-    "manchester united": ["man united"],
-}
+ALIASES={"psg":["paris saint germain","paris saint-germain","paris sg","psg"],
+"paris saint germain":["psg","paris sg","paris saint-germain"],
+"man utd":["manchester united","manchester utd","man united"],
+"manchester united":["man utd","man united","manchester utd"],
+"inter":["inter milan","internazionale"],"internazionale":["inter milan","inter"]}
 
-def aliases(q):
-    n=norm(q)
-    return {n,*[norm(x) for x in ALIASES.get(n,[])]}
-
-def team_score(t,q):
-    a=aliases(q); best=0
-    for key,base in [("name",100),("shortName",92),("tla",82)]:
-        v=norm(t.get(key,""))
-        if v in a: best=max(best,base)
-        for x in a:
-            if len(x)>=5 and (v.startswith(x) or x.startswith(v)):
-                best=max(best,base-12)
+def name_score(q,t):
+    q=clean(q); qs={q,*[clean(x) for x in ALIASES.get(q,[])]}; best=0
+    for k,b in [("name",100),("shortName",94),("tla",86)]:
+        v=clean(t.get(k,""))
+        if v in qs: best=max(best,b)
+        best=max(best,88*difflib.SequenceMatcher(None,q,v).ratio())
+        if len(q)>3 and (q in v or v in q):best=max(best,82)
     return best
 
-def resolve_team(q, token, competitions):
-    candidates={}
-    # Search teams in every competition visible to the account.
-    for comp in competitions:
-        code=comp.get("code")
-        if not code: continue
-        data,err=fd_get(f"/competitions/{code}/teams",token,{"limit":100})
-        if err: continue
-        for t in (data or {}).get("teams",[]):
-            s=team_score(t,q)
-            if s and (t["id"] not in candidates or s>candidates[t["id"]][0]):
-                candidates[t["id"]]=(s,t,code)
-    vals=sorted(candidates.values(), key=lambda z:z[0], reverse=True)
-    if not vals: return None, []
-    # Never silently choose between equal-strength candidates.
-    if len(vals)>1 and vals[0][0] == vals[1][0]:
-        return None,[v[1] for v in vals[:10]]
-    return vals[0][1],[v[1] for v in vals[:10]]
+@st.cache_data(ttl=3600,show_spinner=False)
+def all_teams(token):
+    out=[]; offset=0
+    for _ in range(12):
+        d,e=api("/teams",token,{"limit":100,"offset":offset})
+        if e: return out,e
+        x=(d or {}).get("teams",[]); out+=x
+        if len(x)<100:break
+        offset+=100
+    return {t["id"]:t for t in out},None
 
-def get_fixture(home_id, away_id, date, token):
-    params={"status":"SCHEDULED","limit":100}
-    if date:
-        params["dateFrom"]=date; params["dateTo"]=date
-    data,err=fd_get(f"/teams/{home_id}/matches",token,params)
-    if err: return None,err
-    for m in (data or {}).get("matches",[]):
-        if m.get("homeTeam",{}).get("id")==home_id and m.get("awayTeam",{}).get("id")==away_id:
-            if not date or m.get("utcDate","")[:10]==date:
-                return m,None
+def resolve(q,token):
+    ts,e=all_teams(token)
+    if e:return None,[],"API_ERROR"
+    scored=sorted([(name_score(q,t),t) for t in ts.values()],reverse=True,key=lambda x:x[0])
+    if not scored:return None,[],"NO_TEAM_DATA"
+    top=scored[0][0]
+    if top>=99:return scored[0][1],scored[:8],"EXACT_OR_ALIAS"
+    close=[x for x in scored if x[0]>=top-3]
+    if top<72 or len(close)>1:return None,close[:8],"AMBIGUOUS_OR_NO_CONFIDENT_MATCH"
+    return scored[0][1],scored[:8],"FUZZY"
+
+def find_fixture(h,a,date,token):
+    p={"status":"SCHEDULED"}
+    if date:p.update({"dateFrom":date,"dateTo":date})
+    d,e=api("/matches",token,p)
+    if not e:
+        for m in (d or {}).get("matches",[]):
+            if m.get("homeTeam",{}).get("id")==h["id"] and m.get("awayTeam",{}).get("id")==a["id"]:
+                if not date or m.get("utcDate","")[:10]==date:return m,None
+    if not date:
+        d,e=api(f"/teams/{h['id']}/matches",token,{"status":"SCHEDULED","limit":100})
+        if not e:
+            for m in (d or {}).get("matches",[]):
+                if m.get("awayTeam",{}).get("id")==a["id"]:return m,None
     return None,"EXACT FIXTURE NOT AVAILABLE"
 
-def get_history(team_id, token, days=3650):
-    # API supplies up to its permitted historical window; request a large window,
-    # then rely only on returned records.
-    end=datetime.now(timezone.utc).date()
-    start=end-timedelta(days=days)
-    data,err=fd_get(f"/teams/{team_id}/matches",token,{
-        "dateFrom":str(start),"dateTo":str(end),"status":"FINISHED","limit":100
-    })
-    if err:return [],err
-    return (data or {}).get("matches",[]),None
+def history(tid,token):
+    out=[]; offset=0
+    for _ in range(6):
+        d,e=api(f"/teams/{tid}/matches",token,{"status":"FINISHED","limit":100,"offset":offset})
+        if e:break
+        x=(d or {}).get("matches",[]);out+=x
+        if len(x)<100:break
+        offset+=100
+    return list({m["id"]:m for m in out if m.get("id")}.values())
 
-def flatten(matches, team_id):
-    rows=[]
-    for m in matches:
-        h=m.get("homeTeam",{}); a=m.get("awayTeam",{})
-        f=(m.get("score") or {}).get("fullTime") or {}
-        fh=(m.get("score") or {}).get("halfTime") or {}
-        if f.get("home") is None or f.get("away") is None: continue
-        home=h.get("id")==team_id
-        gf=f["home"] if home else f["away"]
-        ga=f["away"] if home else f["home"]
-        fhf=fh.get("home") if home else fh.get("away")
-        fha=fh.get("away") if home else fh.get("home")
-        rows.append({
-            "date":m.get("utcDate","")[:10],
-            "match_id":m.get("id"),
-            "opponent":a.get("name") if home else h.get("name"),
-            "venue":"HOME" if home else "AWAY",
-            "gf":gf,"ga":ga,
-            "fhf":fhf if fhf is not None else np.nan,
-            "fha":fha if fha is not None else np.nan,
-            "comp":m.get("competition",{}).get("name","")
-        })
-    return pd.DataFrame(rows).sort_values("date") if rows else pd.DataFrame()
+def frame(ms,tid):
+    r=[]
+    for m in ms:
+        f=(m.get("score") or {}).get("fullTime") or {}; h=(m.get("score") or {}).get("halfTime") or {}
+        if f.get("home") is None:continue
+        home=m.get("homeTeam",{}).get("id")==tid
+        r.append({"date":m.get("utcDate","")[:10],"id":m["id"],
+                  "gf":f["home"] if home else f["away"],"ga":f["away"] if home else f["home"],
+                  "fhgf":h.get("home") if home else h.get("away"),
+                  "fhga":h.get("away") if home else h.get("home"),
+                  "venue":"H" if home else "A"})
+    return pd.DataFrame(r).sort_values("date").reset_index(drop=True)
 
-# -------------------- features --------------------
-def weighted_mean(df, col, n=20):
-    x=df.dropna(subset=[col]).tail(n)
-    if len(x)==0:return np.nan
+KEY=["gf","ga","pts","win","draw","loss","cs","fts","fhgf","fhga","shgf","shga","btts"]
+def features(d,n=20):
+    x=d.tail(n)
+    if len(x)==0:return None
     w=np.arange(1,len(x)+1)
-    return float(np.average(x[col],weights=w))
+    def wm(s):
+        s=s.dropna().tail(n)
+        return float(np.average(s,weights=np.arange(1,len(s)+1))) if len(s) else 0.
+    return {"gf":wm(d.gf),"ga":wm(d.ga),
+    "pts":float(np.average(np.where(x.gf>x.ga,3,np.where(x.gf==x.ga,1,0)),weights=w)),
+    "win":float(np.average(x.gf>x.ga,weights=w)),"draw":float(np.average(x.gf==x.ga,weights=w)),
+    "loss":float(np.average(x.gf<x.ga,weights=w)),"cs":float(np.average(x.ga==0,weights=w)),
+    "fts":float(np.average(x.gf==0,weights=w)),"fhgf":wm(d.fhgf),"fhga":wm(d.fhga),
+    "shgf":wm(d.gf-d.fhgf),"shga":wm(d.ga-d.fhga),"btts":float(np.average((x.gf>0)&(x.ga>0),weights=w))}
 
-def form_features(df, n):
-    x=df.tail(n)
-    if len(x)==0:return {}
-    pts=np.where(x.gf>x.ga,3,np.where(x.gf==x.ga,1,0))
-    return {
-        "games":len(x),
-        "gf":weighted_mean(df,"gf",n),
-        "ga":weighted_mean(df,"ga",n),
-        "points":float(np.average(pts,weights=np.arange(1,len(x)+1))),
-        "win_rate":float(np.average((x.gf>x.ga).astype(float),weights=np.arange(1,len(x)+1))),
-        "draw_rate":float(np.average((x.gf==x.ga).astype(float),weights=np.arange(1,len(x)+1))),
-        "loss_rate":float(np.average((x.gf<x.ga).astype(float),weights=np.arange(1,len(x)+1))),
-        "cs":float(np.average((x.ga==0).astype(float),weights=np.arange(1,len(x)+1))),
-        "fts":float(np.average((x.gf==0).astype(float),weights=np.arange(1,len(x)+1))),
-        "fhf":weighted_mean(df,"fhf",n),
-        "fha":weighted_mean(df,"fha",n),
-        "shf":weighted_mean(df.assign(shf=df.gf-df.fhf),"shf",n),
-        "sha":weighted_mean(df.assign(sha=df.ga-df.fha),"sha",n),
-        "btts":float(np.average(((x.gf>0)&(x.ga>0)).astype(float),weights=np.arange(1,len(x)+1))),
-    }
+def train(d):
+    if len(d)<25:return None
+    X=[];y=[];dates=[]
+    for i in range(10,len(d)):
+        f=features(d.iloc[:i]);r=d.iloc[i]
+        X.append([f[k] for k in KEY]);y.append(2 if r.gf>r.ga else 1 if r.gf==r.ga else 0);dates.append(r.date)
+    o=np.argsort(dates);X=np.array(X)[o];y=np.array(y)[o];cut=max(12,int(.8*len(y)))
+    if len(set(y[:cut]))<3:return None
+    lr=make_pipeline(StandardScaler(),LogisticRegression(max_iter=2000));gb=HistGradientBoostingClassifier(max_iter=150,random_state=42)
+    lr.fit(X[:cut],y[:cut]);gb.fit(X[:cut],y[:cut]);p=(lr.predict_proba(X[cut:])+gb.predict_proba(X[cut:]))/2
+    metrics=(cut,len(y)-cut,accuracy_score(y[cut:],np.argmax(p,1)),log_loss(y[cut:],p,labels=[0,1,2]))
+    lr.fit(X,y);gb.fit(X,y);return lr,gb,metrics
 
-def elo_replay(home_df, away_df):
-    games=[]
-    # Build combined chronological match list from both histories.
-    for _,r in home_df.iterrows():
-        games.append((r.date, "H", r))
-    for _,r in away_df.iterrows():
-        games.append((r.date, "A", r))
-    # Histories overlap; duplicate match IDs are removed.
-    seen=set(); ordered=[]
-    for d,side,r in sorted(games,key=lambda x:x[0]):
-        if r.match_id in seen: continue
-        seen.add(r.match_id); ordered.append(r)
-    elo={}
-    K=22
-    for r in ordered:
-        # Team IDs are not present in flattened row; use names as stable local keys.
-        # For prediction we estimate relative strength from the two historical populations.
-        pass
-    # A transparent team Elo approximation using chronological records against opponent names.
-    def one(df):
-        e=1500.0
-        for _,r in df.iterrows():
-            exp=1/(1+10**((1500-e)/400))
-            actual=1 if r.gf>r.ga else .5 if r.gf==r.ga else 0
-            margin=1+min(abs(r.gf-r.ga),3)*0.15
-            e += K*margin*(actual-exp)
-        return e
-    return one(home_df),one(away_df)
+def elo(d):
+    e=1500.
+    for _,r in d.sort_values("date").iterrows():
+        exp=1/(1+10**((1500-e)/400));act=1 if r.gf>r.ga else .5 if r.gf==r.ga else 0
+        e+=22*(1+.15*min(abs(r.gf-r.ga),4))*(act-exp)
+    return e
 
-def h2h(home_id,away_id,token,limit=100):
-    # Team endpoint history is used and exact pair is filtered locally.
-    data,err=fd_get(f"/teams/{home_id}/matches",token,{"status":"FINISHED","limit":limit})
-    if err:return pd.DataFrame(),err
-    out=[]
-    for m in (data or {}).get("matches",[]):
-        if {m.get("homeTeam",{}).get("id"),m.get("awayTeam",{}).get("id")}=={home_id,away_id}:
-            f=(m.get("score") or {}).get("fullTime") or {}
-            if f.get("home") is not None:
-                out.append(m)
-    return pd.DataFrame(out),None
-
-# -------------------- ML training --------------------
-def build_training(home_matches, away_matches):
-    # Train a real chronological classifier from each team's historical matches.
-    # Features are match-context statistics available before prediction.
-    allrows=[]
-    for df, team_label in [(home_matches,"home"),(away_matches,"away")]:
-        if len(df)<8: continue
-        for i in range(5,len(df)):
-            past=df.iloc[:i]
-            f=form_features(past,10)
-            if not f:continue
-            r=df.iloc[i]
-            # target from team's perspective: 0=loss,1=draw,2=win
-            y=2 if r.gf>r.ga else 1 if r.gf==r.ga else 0
-            x=[f.get(k,0) for k in ["gf","ga","points","win_rate","draw_rate","loss_rate","cs","fts","fhf","fha","shf","sha","btts"]]
-            x += [1 if team_label=="home" else 0]
-            allrows.append((r.date,x,y))
-    allrows.sort(key=lambda z:z[0])
-    if len(allrows)<30:return None
-    X=np.array([z[1] for z in allrows],float); y=np.array([z[2] for z in allrows])
-    cut=max(20,int(len(X)*.8))
-    model=make_pipeline(StandardScaler(),LogisticRegression(max_iter=2000,multi_class="auto"))
-    model.fit(X[:cut],y[:cut])
-    pred=model.predict(X[cut:]); proba=model.predict_proba(X[cut:])
-    metrics={
-        "train":cut,"test":len(X)-cut,
-        "accuracy":accuracy_score(y[cut:],pred),
-        "log_loss":log_loss(y[cut:],proba,labels=[0,1,2])
-    }
-    # Fit final model on all historical examples.
-    model.fit(X,y)
-    return model,metrics
-
-# -------------------- probabilities --------------------
-def pois_matrix(lh,la,maxg=8):
-    p=np.zeros((maxg+1,maxg+1))
-    for i in range(maxg+1):
-        for j in range(maxg+1):
-            p[i,j]=poisson.pmf(i,lh)*poisson.pmf(j,la)
+def pm(a,b,N=8):
+    p=np.array([[poisson.pmf(i,a)*poisson.pmf(j,b) for j in range(N+1)] for i in range(N+1)])
     return p/p.sum()
-
+def x12(p):return np.array([np.tril(p,-1).sum(),np.trace(p),np.triu(p,1).sum()])
 def markets(p):
-    out={}
-    home=np.tril(p,-1).sum(); draw=np.trace(p); away=np.triu(p,1).sum()
-    out.update({"Home Win":home,"Draw":draw,"Away Win":away,
-                "1X":home+draw,"X2":draw+away,"12":home+away})
-    total=np.zeros(17)
-    for i in range(p.shape[0]):
-        for j in range(p.shape[1]): total[i+j]+=p[i,j]
-    for n in [0.5,1.5,2.5,3.5,4.5,5.5]:
-        k=int(n+0.5)
-        out[f"Over {n}"]=total[k:].sum()
-        out[f"Under {n}"]=total[:k].sum()
-    btts=sum(p[i,j] for i in range(1,p.shape[0]) for j in range(1,p.shape[1]))
-    out["BTTS Yes"]=btts;out["BTTS No"]=1-btts
-    for n in [0.5,1.5,2.5]:
-        k=int(n+0.5)
-        out[f"Home Over {n}"]=p[k:,:].sum()
-        out[f"Home Under {n}"]=p[:k,:].sum()
-        out[f"Away Over {n}"]=p[:,k:].sum()
-        out[f"Away Under {n}"]=p[:,:k].sum()
-    out["Home Clean Sheet"]=p[:,0].sum()
-    out["Away Clean Sheet"]=p[0,:].sum()
-    out["Home Win To Nil"]=p[1:,0].sum()
-    out["Away Win To Nil"]=p[0,1:].sum()
-    return out
+    o={};x=x12(p);o.update({"1":x[0],"X":x[1],"2":x[2],"1X":x[0]+x[1],"X2":x[1]+x[2],"12":x[0]+x[2]})
+    for n in [.5,1.5,2.5,3.5,4.5]:
+        k=int(n+.5);o[f"Over {n}"]=sum(p[i,j] for i in range(9) for j in range(9) if i+j>=k);o[f"Under {n}"]=1-o[f"Over {n}"]
+    o["BTTS Yes"]=sum(p[i,j] for i in range(1,9) for j in range(1,9));o["BTTS No"]=1-o["BTTS Yes"]
+    for side,vec in [("Home",p.sum(1)),("Away",p.sum(0))]:
+        for n in [.5,1.5,2.5]:o[f"{side} Over {n}"]=vec[int(n+.5):].sum()
+    o["Home Clean Sheet"]=p[:,0].sum();o["Away Clean Sheet"]=p[0,:].sum()
+    o["Home Win To Nil"]=p[1:,0].sum();o["Away Win To Nil"]=p[0,1:].sum()
+    return o
 
-def top_scores(p,n=10):
-    z=[]
-    for i in range(p.shape[0]):
-        for j in range(p.shape[1]):z.append((i,j,p[i,j]))
-    return sorted(z,key=lambda x:x[2],reverse=True)[:n]
-
-# -------------------- optional odds --------------------
-def odds_api(token, event_name):
-    if not token:return []
-    # Optional The Odds API v4 connector. The app never fabricates odds.
-    try:
-        r=requests.get("https://api.the-odds-api.com/v4/sports/",params={"apiKey":token},timeout=20)
-        if r.status_code!=200:return []
-        sports=r.json()
-        out=[]
-        for s in sports:
-            if not s.get("active") or not s.get("key","").startswith("soccer_"):continue
-            rr=requests.get(f"https://api.the-odds-api.com/v4/sports/{s['key']}/odds",
-                            params={"apiKey":token,"regions":"eu","markets":"h2h,totals,btts","oddsFormat":"decimal"},timeout=20)
-            if rr.status_code!=200:continue
-            for e in rr.json():
-                name=" vs ".join(e.get("home_team","") for _ in [0])
-                if norm(e.get("home_team","")) in norm(event_name) or norm(e.get("away_team","")) in norm(event_name):
-                    out.append(e)
-        return out
-    except:return []
-
-# -------------------- UI --------------------
-st.title("⚽ Football AI Predictor")
-st.caption("Real ML + Elo/Form + Poisson • Exact fixture • football-data.org v4 • optional live bookmaker odds")
-
+st.title("⚽ Football AI Predictor V2")
+st.caption("Real ML + Elo + Form + Poisson • football-data.org v4")
 with st.sidebar:
-    st.header("MATCH")
-    home=st.text_input("HOME TEAM","Paris Saint-Germain")
-    away=st.text_input("AWAY TEAM","Lens")
-    match_date=st.text_input("MATCH DATE (optional)","")
-    fd_token=st.text_input("football-data.org X-Auth-Token",type="password")
-    st.divider()
-    odds_token=st.text_input("Odds API key (optional)",type="password")
-    st.caption("Odds are never invented. Without a real odds provider key, only model/fair odds are shown.")
+    home=st.text_input("HOME TEAM","Paris Saint-Germain");away=st.text_input("AWAY TEAM","Lens")
+    date=st.text_input("MATCH DATE (optional)");token=st.text_input("football-data.org X-Auth-Token",type="password")
+if not token:st.info("Enter your football-data.org token.");st.stop()
 
-if not fd_token:
-    st.info("Enter your football-data.org token to start.")
-    st.stop()
-
-comps,err=fd_get("/competitions",fd_token)
-if err:
-    st.error(f"football-data.org API: {err}")
-    st.stop()
-competitions=comps.get("competitions",[])
-st.success(f"API connected • {len(competitions)} competitions visible to this account")
-
-if st.button("🔮 ANALYZE MATCH",type="primary",use_container_width=True):
-    with st.spinner("Resolving teams and exact fixture..."):
-        ht,hcand=resolve_team(home,fd_token,competitions)
-        at,acand=resolve_team(away,fd_token,competitions)
-    if not ht or not at:
-        st.error("TEAM RESOLUTION FAILED — the requested team is not uniquely available to this API account.")
+if st.button("🔮 PREDICT",type="primary",use_container_width=True):
+    h,hc,hs=resolve(home,token);a,ac,ass=resolve(away,token)
+    if not h or not a:
+        st.error("TEAM NOT FOUND / NOT UNIQUELY RESOLVED")
         c1,c2=st.columns(2)
-        with c1:
-            st.write("Home candidates")
-            if hcand:st.dataframe(pd.DataFrame(hcand)[["id","name","shortName","tla"]],hide_index=True)
-        with c2:
-            st.write("Away candidates")
-            if acand:st.dataframe(pd.DataFrame(acand)[["id","name","shortName","tla"]],hide_index=True)
+        for c,title,data in [(c1,"Home candidates",hc),(c2,"Away candidates",ac)]:
+            with c:
+                st.write(title);st.dataframe(pd.DataFrame([{"ID":t["id"],"Name":t["name"],"Short":t.get("shortName"),"TLA":t.get("tla"),"match":round(s,1)} for s,t in data]),hide_index=True)
         st.stop()
-
-    fixture,fe= get_fixture(ht["id"],at["id"],match_date or None,fd_token)
-    if not fixture:
-        st.error("EXACT FIXTURE NOT AVAILABLE")
-        st.caption("No replacement fixture is selected.")
-        st.stop()
-
-    st.success("EXACT FIXTURE: YES")
-    st.subheader(f"{fixture['homeTeam']['name']}  vs  {fixture['awayTeam']['name']}")
-    st.write(f"{fixture.get('competition',{}).get('name','Unknown')} • {fixture.get('utcDate','')}")
-
-    with st.spinner("Collecting historical data allowed by football-data.org..."):
-        hm,he=get_history(ht["id"],fd_token)
-        time.sleep(1.1)
-        am,ae=get_history(at["id"],fd_token)
-    H=flatten(hm,ht["id"]); A=flatten(am,at["id"])
-    if len(H)<5 or len(A)<5:
-        st.error("DATA NOT AVAILABLE — insufficient historical matches from this API account.")
-        st.stop()
-
-    HF=form_features(H,20);AF=form_features(A,20)
-    HH=form_features(H[H.venue=="HOME"],15) if len(H[H.venue=="HOME"]) else HF
-    AA=form_features(A[A.venue=="AWAY"],15) if len(A[A.venue=="AWAY"]) else AF
-
-    # Expected goals are formed from attack/concession rates, with modern form weighted.
-    home_xg=np.clip(0.58*HF["gf"]+0.42*AA["ga"],0.05,4.5)
-    away_xg=np.clip(0.58*AF["gf"]+0.42*HH["ga"],0.05,4.5)
-    fh_home=np.clip(0.58*HF["fhf"]+0.42*AA["fha"],0.02,2.5)
-    fh_away=np.clip(0.58*AF["fhf"]+0.42*HH["fha"],0.02,2.5)
-    sh_home=max(.02,home_xg-fh_home);sh_away=max(.02,away_xg-fh_away)
-
-    FH=pois_matrix(fh_home,fh_away)
-    SH=pois_matrix(sh_home,sh_away)
-    # Convolution: FT is mathematically consistent with FH + SH.
-    FT=np.zeros_like(FH)
-    for i in range(FT.shape[0]):
-        for j in range(FT.shape[1]):
-            for a in range(i+1):
-                for b in range(j+1):
-                    if a<FH.shape[0] and b<FH.shape[1] and i-a<SH.shape[0] and j-b<SH.shape[1]:
-                        FT[i,j]+=FH[a,b]*SH[i-a,j-b]
+    fx,e=find_fixture(h,a,date or None,token)
+    if not fx:st.error("EXACT FIXTURE NOT AVAILABLE");st.stop()
+    st.success("EXACT FIXTURE: YES");st.header(f"{fx['homeTeam']['name']} vs {fx['awayTeam']['name']}")
+    st.write(f"{fx.get('competition',{}).get('name','Unknown')} • {fx.get('utcDate','')}")
+    H=frame(history(h["id"],token),h["id"]);A=frame(history(a["id"],token),a["id"])
+    if len(H)<10 or len(A)<10:st.error("DATA NOT AVAILABLE");st.stop()
+    fh,fa=features(H),features(A);hh=features(H[H.venue=="H"],15) or fh;aa=features(A[A.venue=="A"],15) or fa
+    hx=max(.05,min(4.5,.6*fh["gf"]+.4*aa["ga"]));ax=max(.05,min(4.5,.6*fa["gf"]+.4*hh["ga"]))
+    f1=max(.02,min(2.5,.6*fh["fhgf"]+.4*aa["fhga"]));f2=max(.02,min(2.5,.6*fa["fhgf"]+.4*hh["fhga"]))
+    s1=max(.02,hx-f1);s2=max(.02,ax-f2);FH=pm(f1,f2);SH=pm(s1,s2);FT=np.zeros_like(FH)
+    for i in range(9):
+        for j in range(9):
+            for u in range(i+1):
+                for v in range(j+1):FT[i,j]+=FH[u,v]*SH[i-u,j-v]
     FT/=FT.sum()
-
-    ml=build_training(H,A)
-    if ml:
-        model,metrics=ml
-        f=HF
-        xf=np.array([[f[k] for k in ["gf","ga","points","win_rate","draw_rate","loss_rate","cs","fts","fhf","fha","shf","sha","btts"]]+[1]])
-        # Team-perspective probabilities are transformed into a match view.
-        hp=model.predict_proba(xf)[0]
-        # away model
-        f2=AF
-        xf2=np.array([[f2[k] for k in ["gf","ga","points","win_rate","draw_rate","loss_rate","cs","fts","fhf","fha","shf","sha","btts"]]+[0]])
-        ap=model.predict_proba(xf2)[0]
-        mlp=np.array([(hp[2]+(1-ap[0]))/2,(hp[1]+ap[1])/2,(hp[0]+(1-ap[2]))/2])
-        mlp=np.clip(mlp,1e-6,None);mlp/=mlp.sum()
-    else:
-        metrics=None
-        mlp=np.array([np.tril(FT,-1).sum(),np.trace(FT),np.triu(FT,1).sum()])
-    # Ensemble: ML is dominant, Poisson supplies score-distribution coherence.
-    pois1x2=np.array([np.tril(FT,-1).sum(),np.trace(FT),np.triu(FT,1).sum()])
-    final=.65*mlp+.35*pois1x2;final/=final.sum()
-
-    # Elo-style rating is displayed and used as a confidence adjustment, not a fake external rating.
-    elo_h,elo_a=elo_replay(H,A)
-    agreement=1-float(np.mean(np.abs(mlp-pois1x2)))/2
-    sample=min(1,(len(H)+len(A))/100)
-    confidence=np.clip(.45*agreement+.35*sample+.20*(1-abs(final[0]-final[2])*0.1),0,1)
-
-    st.divider()
-    st.header("🤖 AI PREDICTION")
-    c1,c2,c3=st.columns(3)
-    with c1:
-        st.metric("Home Win",f"{final[0]*100:.1f}%")
-    with c2:
-        st.metric("Draw",f"{final[1]*100:.1f}%")
-    with c3:
-        st.metric("Away Win",f"{final[2]*100:.1f}%")
-
-    st.subheader("FIRST HALF")
-    fh1=np.array([np.tril(FH,-1).sum(),np.trace(FH),np.triu(FH,1).sum()])
-    bs=np.unravel_index(np.argmax(FH),FH.shape)
-    st.write(f"Expected: **{fh_home:.2f} - {fh_away:.2f}**")
-    st.write(f"1/X/2: **{fh1[0]*100:.1f}% / {fh1[1]*100:.1f}% / {fh1[2]*100:.1f}%**")
-    st.write(f"Most likely: **{bs[0]}-{bs[1]}**")
-
-    st.subheader("SECOND HALF")
-    sh1=np.array([np.tril(SH,-1).sum(),np.trace(SH),np.triu(SH,1).sum()])
-    ss=np.unravel_index(np.argmax(SH),SH.shape)
-    st.write(f"Expected: **{sh_home:.2f} - {sh_away:.2f}**")
-    st.write(f"1/X/2: **{sh1[0]*100:.1f}% / {sh1[1]*100:.1f}% / {sh1[2]*100:.1f}%**")
-    st.write(f"Most likely: **{ss[0]}-{ss[1]}**")
-
-    st.subheader("FULL TIME")
-    st.write(f"Expected: **{home_xg:.2f} - {away_xg:.2f}**")
-    ftbest=np.unravel_index(np.argmax(FT),FT.shape)
-    st.write(f"Most likely: **{ftbest[0]}-{ftbest[1]}**")
-    st.write(f"Confidence: **{confidence*100:.1f}%**")
-
-    st.subheader("TOP 10 CORRECT SCORES")
-    ts=top_scores(FT)
-    st.dataframe(pd.DataFrame([{"Score":f"{i}-{j}","Probability":v*100,"Fair Odds":1/v if v>0 else np.inf} for i,j,v in ts]),hide_index=True,use_container_width=True)
-
-    st.subheader("MARKETS")
-    mk=markets(FT)
-    mdf=pd.DataFrame([{"Market":k,"Model Probability":v,"Fair Odds":(1/v if v>0 else np.inf)} for k,v in mk.items()])
-    mdf["Model Probability"]=mdf["Model Probability"]*100
-    st.dataframe(mdf.sort_values("Model Probability",ascending=False),hide_index=True,use_container_width=True)
-
-    st.subheader("MODEL")
-    if metrics:
-        st.write(f"Chronological training: **{metrics['train']}** • test: **{metrics['test']}** • Accuracy: **{metrics['accuracy']:.3f}** • Log Loss: **{metrics['log_loss']:.3f}**")
-    else:
-        st.warning("Not enough historical examples for ML validation; prediction remains Poisson-based. No synthetic training rows are created.")
-    st.write(f"Elo-style relative ratings: **{elo_h:.0f} vs {elo_a:.0f}**")
-    st.write(f"Model agreement: **{agreement*100:.1f}%**")
-
-    # Optional odds connector. If absent, explicitly say unavailable.
-    st.subheader("BOOKMAKER ODDS")
-    if odds_token:
-        st.info("Odds connector enabled. Only odds returned by the external odds provider are shown.")
-        odds=odds_api(odds_token,f"{fixture['homeTeam']['name']} {fixture['awayTeam']['name']}")
-        if not odds:
-            st.warning("BOOKMAKER ODDS NOT AVAILABLE for this fixture from the configured provider.")
-        else:
-            st.json(odds)
-    else:
-        st.warning("BOOKMAKER ODDS NOT AVAILABLE — no odds-provider API key was supplied.")
-        st.caption("Fair odds below are model-implied only; they are NOT bookmaker odds.")
-
-    # Best bets based on model probabilities alone when no bookmaker price exists.
-    # They are recommendations, not guaranteed outcomes.
-    candidates=[]
-    for k,v in mk.items():
-        if v>=.55:
-            candidates.append((v,k,1/v if v else np.inf))
-    candidates=sorted(candidates,reverse=True)[:3]
-    st.subheader("🔥 BEST MODEL MARKETS")
-    if candidates:
-        st.dataframe(pd.DataFrame([{"Rank":i+1,"Market":k,"Probability":v*100,"Fair Odds":o,"Bookmaker Odds":"NOT AVAILABLE","Value":"NOT CALCULATED"} for i,(v,k,o) in enumerate(candidates)]),hide_index=True,use_container_width=True)
-    else:
-        st.write("No market reaches the configured confidence threshold. No forced bet is produced.")
-
-    st.subheader("DATA COLLECTED")
-    st.write(f"Home historical matches: **{len(H)}** | Away historical matches: **{len(A)}**")
-    st.write(f"Home last 5/10/15: **{len(H.tail(5))}/{len(H.tail(10))}/{len(H.tail(15))}**")
-    st.write(f"Away last 5/10/15: **{len(A.tail(5))}/{len(A.tail(10))}/{len(A.tail(15))}**")
-    st.caption("No unavailable fixture, bookmaker odds, team, or historical statistic is fabricated.")
+    mh,ma=train(H),train(A);pp=x12(FT)
+    if mh and ma:
+        def pred(m,d):
+            x=np.array([[features(d)[k] for k in KEY]]);return (m[0].predict_proba(x)[0]+m[1].predict_proba(x)[0])/2
+        hp,ap=pred(mh,H),pred(ma,A);ml=np.array([(hp[2]+ap[0])/2,(hp[1]+ap[1])/2,(hp[0]+ap[2])/2]);ml/=ml.sum();final=.65*ml+.35*pp
+    else:final=pp
+    final/=final.sum()
+    conf=np.clip(.5*min((len(H)+len(A))/120,1)+.5*(1-np.mean(np.abs((ml if mh and ma else pp)-pp))/2),0,1)
+    for title,P,ex in [("FIRST HALF",FH,(f1,f2)),("SECOND HALF",SH,(s1,s2)),("FULL TIME",FT,(hx,ax))]:
+        st.subheader(title);q=x12(P);z=np.unravel_index(np.argmax(P),P.shape)
+        st.write(f"Expected: **{ex[0]:.2f} - {ex[1]:.2f}**")
+        st.write(f"1/X/2: **{q[0]*100:.1f}% / {q[1]*100:.1f}% / {q[2]*100:.1f}%**")
+        st.write(f"Most likely: **{z[0]}-{z[1]} ({P[z]*100:.1f}%)**")
+    st.metric("MODEL CONFIDENCE",f"{conf*100:.1f}%")
+    st.subheader("TOP 10 SCORES")
+    scores=sorted([(FT[i,j],f"{i}-{j}") for i in range(9) for j in range(9)],reverse=True)[:10]
+    st.dataframe(pd.DataFrame([{"Score":s,"Probability":p*100,"Fair Odds":1/p} for p,s in scores]),hide_index=True)
+    mm=markets(FT);md=pd.DataFrame([{"Market":k,"Probability":v*100,"Fair Odds":1/v} for k,v in mm.items() if v>0])
+    st.subheader("MARKETS");st.dataframe(md.sort_values("Probability",ascending=False),hide_index=True,use_container_width=True)
+    cand=sorted([(v*(.5+.5*conf),k,v,1/v) for k,v in mm.items() if v>=.55],reverse=True)[:3]
+    st.subheader("🔥 BEST MODEL BETS")
+    if cand:st.dataframe(pd.DataFrame([{"Rank":i+1,"Market":k,"Probability":v*100,"Fair Odds":o,"Bookmaker Odds":"NOT AVAILABLE","Value":"NOT CALCULATED"} for i,(_,k,v,o) in enumerate(cand)]),hide_index=True)
+    else:st.write("No sufficiently supported market.")
+    st.subheader("DATA COLLECTED");st.write(f"{h['name']}: {len(H)} matches • {a['name']}: {len(A)} matches • Elo: {elo(H):.0f} vs {elo(A):.0f}")
+    if mh and ma:
+        st.write(f"Chronological ML — Home train/test: {mh[2][0]}/{mh[2][1]}, accuracy {mh[2][2]:.3f}, log loss {mh[2][3]:.3f}")
+        st.write(f"Chronological ML — Away train/test: {ma[2][0]}/{ma[2][1]}, accuracy {ma[2][2]:.3f}, log loss {ma[2][3]:.3f}")
+    else:st.warning("Insufficient historical examples for ML validation; no synthetic data is created.")
+    st.caption("No fabricated fixtures, odds, teams, or statistics.")
